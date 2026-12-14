@@ -1,0 +1,72 @@
+name: Daily data and website
+on:
+  push:
+    branches: [main]
+    paths: ['buffett-site.zip', 'index.html', 'css/**', 'js/**', 'pipeline/**']
+  schedule:
+    - cron: '37 23 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: buffett-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import original application archive once
+        run: |
+          python - <<'PY'
+          import zipfile, pathlib
+          if not pathlib.Path('index.html').exists():
+              with zipfile.ZipFile('buffett-site.zip') as z:
+                  for item in z.infolist():
+                      p = pathlib.PurePosixPath(item.filename)
+                      if item.is_dir(): continue
+                      if p.is_absolute() or '..' in p.parts or not p.parts: raise ValueError('Unsafe ZIP member')
+                      if not (p.parts[0] in {'css','js','pipeline','tests','docs'} or str(p) in {'index.html','.gitignore','README.md','AGENTS.md','CLAUDE.md','CHANGELOG.md','PROJECT_STATUS.md'}): continue
+                      dest = pathlib.Path(*p.parts)
+                      dest.parent.mkdir(parents=True,exist_ok=True)
+                      dest.write_bytes(z.read(item))
+          PY
+      - name: Refresh daily financial data
+        env:
+          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+          PUBLISH_LICENSED_QUOTES: ${{ vars.PUBLISH_LICENSED_QUOTES }}
+        run: python pipeline/update_daily.py
+      - name: Validate scripts and save source and snapshot
+        run: |
+          for f in js/*.js; do node --check "$f"; done
+          python -m unittest discover -s pipeline -p 'test_*.py'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add index.html css js pipeline tests docs .gitignore README.md AGENTS.md CLAUDE.md CHANGELOG.md PROJECT_STATUS.md
+          if ! git diff --cached --quiet; then
+            git commit -m 'Import application / refresh daily source data'
+            git push origin HEAD:main
+          fi
+      - uses: actions/configure-pages@v5
+      - name: Assemble public site (no keys, logs or private files)
+        run: |
+          mkdir -p _site
+          cp index.html _site/
+          cp -R css js _site/
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
